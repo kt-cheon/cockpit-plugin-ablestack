@@ -1,5 +1,6 @@
 import cockpit from "cockpit";
 import { isIpv4 } from "../../wizard/validation";
+import type { ClusterConfigProfile } from "./cluster-config";
 
 export type ReportDeployment = "hci" | "vm" | "standalone";
 export type ReportService = "glue" | "mold" | "wall";
@@ -14,7 +15,7 @@ export const REPORT_SERVICES = {
 const REPORT_HOST_LIMIT = 128;
 export const REPORT_HOST_COUNTS = {
   hci: { minimum: 3, maximum: REPORT_HOST_LIMIT, initial: 3 },
-  vm: { minimum: 1, maximum: REPORT_HOST_LIMIT, initial: 2 },
+  vm: { minimum: 1, maximum: REPORT_HOST_LIMIT, initial: 1 },
   standalone: { minimum: 1, maximum: 1, initial: 1 },
 } as const;
 export const REPORT_EVIDENCE_CATEGORIES = ["설치", "네트워크 이중화", "물리 전원 케이블 이중화", "HA(고가용성)"] as const;
@@ -94,15 +95,27 @@ export function reportDeployment(clusterType: string): ReportDeployment {
   return clusterType === "ablestack-standalone" ? "standalone" : "vm";
 }
 
-export function createReportDraft(clusterType: string): ReportDraft {
+export function createReportDraft(clusterType: string, profile?: ClusterConfigProfile): ReportDraft {
   const deployment = reportDeployment(clusterType);
+  const { minimum, maximum, initial } = REPORT_HOST_COUNTS[deployment];
+  const savedHosts = profile?.hosts ?? [];
+  const hostCount = savedHosts.length ? Math.min(maximum, Math.max(minimum, savedHosts.length)) : initial;
+  const ccvmIp = profile?.ccvmIp || "";
   return {
     project: "ABLESTACK", operator: "", deployment, details: true, directory: "/var/lib/ablestack/reports",
     timeoutSeconds: "45", ccvmIp: "", allowUntrustedTls: true, masterHost: 0, sharedHostAccount: true, cockpit: account("root"),
-    hosts: Array.from({ length: REPORT_HOST_COUNTS[deployment].initial }, (_, index) => reportHost(index)),
+    hosts: Array.from({ length: hostCount }, (_, index) => {
+      const host = reportHost(index);
+      const savedHost = savedHosts[index];
+      if (savedHost) {
+        if (savedHost.hostname.length > 0 && savedHost.hostname.length <= 42) host.endpoint.name = savedHost.hostname;
+        if (hasIp(savedHost.ablecube)) host.endpoint.address = savedHost.ablecube;
+      }
+      return host;
+    }),
     services: {
       glue: { endpoint: endpoint("Glue"), account: account("ablestack") },
-      mold: { endpoint: endpoint("Mold"), account: account("admin") },
+      mold: { endpoint: { ...endpoint("Mold"), address: hasIp(ccvmIp) ? ccvmIp : "" }, account: account("admin") },
       wall: { endpoint: { ...endpoint("Wall", "ccvm"), settleSeconds: "4" }, account: account("admin") },
     },
     dashboards: {}, vmGroup: "", evidence: [],
@@ -220,7 +233,7 @@ function checkedEvidence(entry: ReportEvidence, index: number) {
 export function buildCaptureReport(draft: ReportDraft) {
   const output_directory = directoryPath(draft.directory);
   const project = textValue(draft.project, "작업명", 50);
-  const operator = textValue(draft.operator, "작업자", 50);
+  const operator = draft.operator.trim() ? textValue(draft.operator, "작업자", 50) : "";
   const timeout_seconds = boundedNumber(draft.timeoutSeconds, "기본 응답 제한 시간", 3, 300);
   const { minimum, maximum } = REPORT_HOST_COUNTS[draft.deployment];
   if (draft.deployment === "standalone" && draft.hosts.length !== 1) {
@@ -264,8 +277,9 @@ export function buildCaptureReport(draft: ReportDraft) {
   return {
     output_directory,
     config: {
-      project, operator, deployment_type: draft.deployment, capture_details: draft.details, timeout_seconds,
+      project, deployment_type: draft.deployment, capture_details: draft.details, timeout_seconds,
       accounts, hosts, services,
+      ...(operator ? { operator } : {}),
       ...(master ? { master_host: master.name } : {}),
       ...(ccvm ? { ccvm_ip: ccvm } : {}),
       ...(evidence.length ? { verification_evidence: evidence } : {}),
@@ -282,11 +296,23 @@ export function buildExistingCaptureReport(directory: string, existingPath: stri
   };
 }
 
-export interface CaptureReportResult {
+export type CaptureReportFormat = "pptx" | "docx";
+
+const REPORT_MIME_TYPES = {
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+};
+
+export interface CaptureReportFile {
   path: string;
   filename: string;
   size: number;
+}
+
+export interface CaptureReportResult extends CaptureReportFile {
   partial: boolean;
+  word?: CaptureReportFile;
+  word_error?: string;
 }
 
 export async function generateCaptureReport(
@@ -303,13 +329,13 @@ export async function generateCaptureReport(
   return response.report;
 }
 
-export async function captureReportDownload(report: CaptureReportResult): Promise<string> {
+export async function captureReportDownload(report: CaptureReportFile, format: CaptureReportFormat): Promise<string> {
   const file = cockpit.file(report.path, { binary: true, max_read_size: report.size });
   try {
     const bytes = await file.read();
-    if (!bytes?.byteLength) throw new Error("생성된 PPTX 파일을 읽을 수 없습니다.");
+    if (!bytes?.byteLength) throw new Error("생성된 " + format.toUpperCase() + " 파일을 읽을 수 없습니다.");
     return URL.createObjectURL(new Blob([new Uint8Array(bytes).buffer], {
-      type: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      type: REPORT_MIME_TYPES[format],
     }));
   } finally {
     file.close();
