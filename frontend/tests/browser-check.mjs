@@ -375,6 +375,7 @@ try {
         const reportType = captureReport.locator('#capture-report-type');
         const reportHostCount = captureReport.locator('#capture-report-host-count');
         const firstCubeAddress = captureReport.locator('#capture-report-cube-1-address');
+        const cubePasswordMode = captureReport.getByRole('combobox', {name: 'Cube 비밀번호 입력 방식'});
         const reportAdvanced = captureReport.locator('.ct-capture-report__advanced');
         const advancedToggle = reportAdvanced.locator(':scope > summary');
         const reportPassword = (target) => captureReport.locator('#capture-report-' + target + '-password');
@@ -385,6 +386,9 @@ try {
         assert.equal(await captureReport.locator('#capture-report-common-username').isVisible(), false);
         assert.equal(await reportHostCount.inputValue(), '3');
         assert.equal(await reportHostCount.evaluate(input => input.readOnly), true);
+        assert.equal(await cubePasswordMode.inputValue(), 'shared');
+        assert.equal(await reportPassword('common').isVisible(), true);
+        assert.equal(await reportPassword('cube-1').count(), 0);
         for (const index of [1, 2, 3]) {
           const address = captureReport.locator('#capture-report-cube-' + index + '-address');
           assert.equal(await address.inputValue(), '10.10.12.' + index);
@@ -405,6 +409,8 @@ try {
         assert.equal(basicRequest.config.operator, undefined);
         assert.equal(basicRequest.config.hosts.length, 3);
         assert.equal(basicRequest.config.hosts[0].ip, '10.10.12.1');
+        assert.deepEqual(basicRequest.config.hosts.map(host => host.account), ['cockpit', 'cockpit', 'cockpit']);
+        assert.equal(basicRequest.config.accounts.cockpit.password, 'fixture-common');
         assert.equal(basicRequest.config.services.glue.ip, '10.10.12.10');
         assert.equal(basicRequest.config.services.glue.port, 18443);
         assert.equal(basicRequest.config.services.mold.ip, '10.10.31.10');
@@ -415,6 +421,10 @@ try {
         await menuTrigger.click();
         await managementMenu.getByRole('menuitem', {name: '구축 결과 보고서 생성', exact: true}).click();
         await page.waitForFunction(() => document.querySelector('#capture-report-cube-1-address')?.value === '10.10.12.1');
+        await cubePasswordMode.selectOption('individual');
+        assert.equal(await reportAdvanced.evaluate((node) => node.open), false);
+        assert.equal(await reportPassword('common').count(), 0);
+        for (const index of [1, 2, 3]) await reportPassword('cube-' + index).fill('fixture-host-' + index);
         await advancedToggle.click();
         await page.screenshot({path: path.join(captures, 'capture-report-advanced.png')});
         assert.equal(await reportHostCount.inputValue(), '3');
@@ -427,16 +437,11 @@ try {
         assert.equal(await firstCubeAddress.inputValue(), '10.10.12.1');
         assert.equal(await captureReport.locator('#capture-report-glue-address').count(), 0);
         await captureReport.locator('summary').filter({hasText: /^Cube 접속 설정$/}).click();
-        await captureReport.locator('#capture-report-common-account').uncheck();
-        assert.equal(await captureReport.locator('#capture-report-common-password').count(), 0);
         await captureReport.locator('#capture-report-project').fill('Fixture Site');
         await captureReport.locator('#capture-report-operator').fill('Fixture Operator');
         await captureReport.locator('#capture-report-directory').fill('/var/tmp/fixture report');
         await captureReport.locator('#capture-report-master').selectOption('1');
-        await captureReport.locator('#capture-report-cube-1-password').fill('fixture-host-1');
         await captureReport.locator('summary').filter({hasText: /^ablecube2$/}).click();
-        await captureReport.locator('#capture-report-cube-2-password').fill('fixture-host-2');
-        await captureReport.locator('#capture-report-cube-3-password').fill('fixture-host-3');
         assert.equal(await captureReport.locator('#capture-report-cube-2-tls').isChecked(), false);
         await captureReport.locator('#capture-report-cube-2-tls').check();
         await captureReport.locator('#capture-report-mold-address').fill('192.0.2.32');
@@ -462,6 +467,7 @@ try {
         assert.equal(captureRequest.config.operator, 'Fixture Operator');
         assert.equal(captureRequest.config.accounts.cockpit_1.password, 'fixture-host-1');
         assert.equal(captureRequest.config.accounts.cockpit_2.password, 'fixture-host-2');
+        assert.equal(captureRequest.config.accounts.cockpit_3.password, 'fixture-host-3');
         assert.deepEqual(captureRequest.config.accounts.wall, {username: 'wall-operator', password_env: 'FIXTURE_WALL_PASSWORD'});
         assert.deepEqual(captureRequest.config.hosts.map(host => host.allow_untrusted_tls), [false, true, false]);
         assert.deepEqual(captureRequest.config.hosts.map(host => host.ip), ['10.10.12.1', '10.10.12.2', '10.10.12.3']);

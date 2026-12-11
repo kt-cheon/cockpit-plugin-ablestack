@@ -138,6 +138,7 @@ export default function CaptureReportModal({ clusterType, onClose }: { clusterTy
   const editedAddresses = React.useRef(new Set<ReportService>());
   const services = reportServices(draft.deployment);
   const hostCount = draft.hosts.length;
+  const cubeFieldWidth = hostCount > 1 && draft.sharedHostAccount ? 4 : 6;
   const supportsHostCount = (kind: ReportDeployment) => {
     const { minimum, maximum } = REPORT_HOST_COUNTS[kind];
     return hostCount >= minimum && hostCount <= maximum;
@@ -317,10 +318,19 @@ export default function CaptureReportModal({ clusterType, onClose }: { clusterTy
               {profile === undefined && <Content component="p">Cube 호스트 정보를 불러오는 중입니다.</Content>}
               {hostError && <Alert isInline variant="warning" title={hostError} />}
               <Grid hasGutter>
-                {profile && <GridItem sm={6}><Field id="capture-report-host-count" label="Cube 호스트 수"
+                {profile && <GridItem sm={cubeFieldWidth}><Field id="capture-report-host-count" label="Cube 호스트 수"
                   value={String(hostCount)} readOnly /></GridItem>}
-                {hostCount > 0 && draft.sharedHostAccount && <GridItem sm={6}>
-                  <PasswordField id="capture-report-common" label={draft.hosts.length === 1 ? "Cube 비밀번호" : "Cube 공통 비밀번호"}
+                {hostCount > 1 && <GridItem sm={cubeFieldWidth}>
+                  <FormGroup label="Cube 비밀번호 입력 방식" fieldId="capture-report-cube-password-mode">
+                    <FormSelect id="capture-report-cube-password-mode" value={draft.sharedHostAccount ? "shared" : "individual"}
+                      onChange={(_, value) => update("sharedHostAccount", value === "shared")}>
+                      <FormSelectOption value="shared" label="공통 비밀번호 사용" />
+                      <FormSelectOption value="individual" label="호스트별 비밀번호 입력" />
+                    </FormSelect>
+                  </FormGroup>
+                </GridItem>}
+                {hostCount > 0 && draft.sharedHostAccount && <GridItem sm={cubeFieldWidth}>
+                  <PasswordField id="capture-report-common" label={hostCount === 1 ? "Cube 비밀번호" : "Cube 공통 비밀번호"}
                     account={draft.cockpit} onChange={(account) => update("cockpit", account)} />
                 </GridItem>}
                 {draft.hosts.map((host, index) => {
@@ -398,8 +408,6 @@ export default function CaptureReportModal({ clusterType, onClose }: { clusterTy
               {source === "form" && <>
                 <details className="ct-capture-report__details">
                   <summary>Cube 접속 설정</summary>
-                  {draft.hosts.length > 1 && <Checkbox id="capture-report-common-account" label="모든 Cube 호스트에 같은 계정 사용"
-                    isChecked={draft.sharedHostAccount} onChange={(_, checked) => update("sharedHostAccount", checked)} />}
                   {hostCount > 0 && draft.sharedHostAccount && <AccountOptions id="capture-report-common" account={draft.cockpit}
                     onChange={(account) => update("cockpit", account)} />}
                   {draft.hosts.map((host, index) => {
