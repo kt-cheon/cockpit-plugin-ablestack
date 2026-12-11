@@ -276,13 +276,17 @@ def genUserFromFile(pubkeyfile: str, privkeyfile: str, hostsfile: str, vm_type: 
     center_vm = vm_type in ('scvm', 'ccvm')
     glue = os_type in ('ablestack-hci', 'ablestack-hci-filesystem')
     operator_name = 'ablestack' if center_vm else 'ablecloud'
-    operator = {'name': operator_name, 'groups': ['wheel'], 'lock_passwd': False,
-                'ssh_authorized_keys': [pubkey], 'sudo': 'ALL=(ALL) NOPASSWD:ALL'}
+    initial_password = {'plain_text_passwd': 'Ablecloud1!'}
     if center_vm:
-        # hashed_passwd also updates the existing operator on the template.
-        operator.update(gecos=operator_name, shell='/bin/bash', hashed_passwd='$6$jMT49BzYvHtGS1FM$liVprsQnA/DOURPRmTIw7249eKT6fYe.GGkHDmAlI7dIXvYuB2cR0Dj28dml1OkrLEqdP6M./fWGmiulOHMG30')
-    else:
-        operator['plain_text_passwd'] = 'Ablecloud1!'
+        # hashed_passwd updates accounts already present in the VM template.
+        initial_password = {
+            'hashed_passwd': ('$6$jMT49BzYvHtGS1FM$liVprsQnA/DOURPRmTIw7249eKT6fYe.GGkHDmAlI7dIXvYu'
+                              'B2cR0Dj28dml1OkrLEqdP6M./fWGmiulOHMG30'),
+        }
+    operator = {'name': operator_name, 'groups': ['wheel'], 'lock_passwd': False,
+                'ssh_authorized_keys': [pubkey], 'sudo': 'ALL=(ALL) NOPASSWD:ALL', **initial_password}
+    if center_vm:
+        operator.update(gecos=operator_name, shell='/bin/bash')
 
     users = []
     ssh_homes = [('root', '/root')]
@@ -295,8 +299,10 @@ def genUserFromFile(pubkeyfile: str, privkeyfile: str, hostsfile: str, vm_type: 
             # Cephadm needs unattended SSH after the human passwords expire.
             users.append({'name': 'ablestack-cephadm', 'shell': '/bin/bash', 'lock_passwd': True,
                           'ssh_authorized_keys': [pubkey], 'sudo': 'ALL=(ALL) NOPASSWD:ALL'})
-    users.extend([operator, {'name': 'root', 'lock_passwd': False, 'plain_text_passwd': 'Ablecloud1!',
-                             'ssh_authorized_keys': [pubkey]}])
+    root = {'name': 'root', 'lock_passwd': center_vm, 'ssh_authorized_keys': [pubkey]}
+    if not center_vm:
+        root.update(initial_password)
+    users.extend([operator, root])
     ssh_homes.append((operator_name, f'/home/{operator_name}'))
 
     write_files = []
@@ -309,8 +315,14 @@ def genUserFromFile(pubkeyfile: str, privkeyfile: str, hostsfile: str, vm_type: 
             write_files.append(entry)
     write_files.append({'encoding': 'base64', 'content': base64.encodebytes(hosts.encode()),
                         'owner': 'root:root', 'path': '/etc/hosts', 'permissions': '0644'})
+    if center_vm:
+        with open(f'{pluginpath}/shell/host/vm-root-ssh.sh', 'rb') as script:
+            write_files.append({'encoding': 'b64', 'content': base64.b64encode(script.read()).decode('ascii'),
+                                'owner': 'root:root', 'path': '/usr/local/sbin/ablestack-vm-root-ssh',
+                                'permissions': '0700'})
     yam = {'disable_root': False, 'ssh_pwauth': True, 'users': users, 'write_files': write_files}
     if center_vm:
+        yam['ssh_deletekeys'] = True
         # users-groups only applies gecos when it creates a user.
         yam['bootcmd'] = [['cloud-init-per', 'instance', 'rename-operator', '/bin/sh', '-ec', """
 if getent passwd ablecloud >/dev/null; then
@@ -389,8 +401,8 @@ def ccvmGen(sn_nic:str, sn_ip:str, sn_prefix: int, sn_gw:str, sn_dns:str):
         ['/usr/bin/systemctl', 'stop', 'cockpit.service'],
     ] + yam2.get('runcmd', [])
     yam2['runcmd'].extend([
+        ['/bin/bash', '/usr/local/sbin/ablestack-vm-root-ssh'],
         ['/usr/bin/passwd', '--expire', 'ablestack'],
-        ['/usr/bin/passwd', '--expire', 'root'],
     ])
     with open(f'{tmpdir}/user-data', 'wt') as f:
         f.write('#cloud-config\n')
@@ -488,8 +500,8 @@ def scvmGen(pn_nic=None, pn_ip=None, pn_prefix=24, cn_nic=None, cn_ip=None, cn_p
             )
     yam2['runcmd'] = [
         ['/usr/bin/systemctl', 'enable', '--now', 'cockpit.socket'],
+        ['/bin/bash', '/usr/local/sbin/ablestack-vm-root-ssh'],
         ['/usr/bin/passwd', '--expire', 'ablestack'],
-        ['/usr/bin/passwd', '--expire', 'root'],
     ]
     if bonds is not None:
         # NetworkManager profiles keep all bond options across cloud-init renderer versions.

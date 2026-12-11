@@ -351,6 +351,41 @@ conffile=fixture
 """
         subprocess.run(['bash', '-c', fixture + cephadm_account + '\n' + source[start:stop]], check=True)
 
+    def test_cephadm_account_preparation_checks_sudoers_without_using_pam(self):
+        source = (REPO / 'shell/host/scvm_bootstrap.sh').read_text()
+        preparation = source.split("<<'CEPHADM_SSH'\n", 1)[1].split('\nCEPHADM_SSH', 1)[0]
+        preparation = preparation.replace('/root/.ssh/id_rsa.pub', './id_rsa.pub')
+        preparation = preparation.replace('/etc/sudoers.d/', './sudoers.d/')
+        (self.root / 'id_rsa.pub').write_text('fixture key\n')
+        (self.root / 'home/.ssh').mkdir(parents=True)
+        (self.root / 'home/.ssh/authorized_keys').write_text('fixture key\n')
+        (self.root / 'sudoers.d').mkdir()
+        fixture = """
+id() { test "$*" = '-u ablestack-cephadm'; }
+getent() { printf '%s\\n' 'ablestack-cephadm:x:1001:1001::./home:/bin/bash'; }
+runuser() { printf 'runuser\\n' >> trace; return 1; }
+sudo() { printf 'sudo\\n' >> trace; return 1; }
+visudo() {
+  case "$1" in
+    -cf) printf 'visudo staged\\n' >> trace
+         grep -Fxq 'ablestack-cephadm ALL=(ALL) NOPASSWD:ALL' "$2" ;;
+    -c) printf 'visudo installed\\n' >> trace
+        test -r ./sudoers.d/90-ablestack-cephadm && test ! -e deny-policy ;;
+    *) return 1 ;;
+  esac
+}
+"""
+        command = ['bash', '-c', fixture + preparation, 'prepare', 'ablestack-cephadm']
+        for _ in range(2):
+            subprocess.run(command, cwd=self.root, check=True)
+        self.assertEqual((self.root / 'trace').read_text().splitlines(),
+                         ['visudo staged', 'visudo installed', 'visudo installed'])
+        self.assertEqual((self.root / 'sudoers.d/90-ablestack-cephadm').stat().st_mode & 0o777, 0o440)
+        (self.root / 'deny-policy').touch()
+        failure = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertIn('Glue 자동화 계정 sudoers 설정', failure.stdout)
+
     def test_progress_filter_handles_split_utf8_and_unterminated_lines_without_exposing_raw_output(self):
         logfile, output = io.BytesIO(), io.StringIO()
         stream = bootstrap.ProgressStream(logfile)

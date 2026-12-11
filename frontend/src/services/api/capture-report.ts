@@ -14,9 +14,9 @@ export const REPORT_SERVICES = {
 
 const REPORT_HOST_LIMIT = 128;
 export const REPORT_HOST_COUNTS = {
-  hci: { minimum: 3, maximum: REPORT_HOST_LIMIT, initial: 3 },
-  vm: { minimum: 1, maximum: REPORT_HOST_LIMIT, initial: 1 },
-  standalone: { minimum: 1, maximum: 1, initial: 1 },
+  hci: { minimum: 3, maximum: REPORT_HOST_LIMIT },
+  vm: { minimum: 1, maximum: REPORT_HOST_LIMIT },
+  standalone: { minimum: 1, maximum: 1 },
 } as const;
 export const REPORT_EVIDENCE_CATEGORIES = ["설치", "네트워크 이중화", "물리 전원 케이블 이중화", "HA(고가용성)"] as const;
 export const REPORT_SELECTORS = ["user", "password", "submit", "domain", "ready", "busy", "frame", "authenticated", "login_error"] as const;
@@ -86,8 +86,14 @@ function endpoint(name: string, source: ReportEndpoint["source"] = "ip"): Report
   };
 }
 
-export function reportHost(index: number, allowUntrustedTls = true): ReportHost {
-  return { endpoint: { ...endpoint("ablecube" + (index + 1)), allowUntrustedTls }, account: account("root") };
+export function glueReportAddress(url: string): Pick<ReportEndpoint, "address" | "port" | "loginUrl"> {
+  const dashboard = new URL(url);
+  const address = ipValue(dashboard.hostname.replace(/^\[|\]$/g, ""), "Glue IP");
+  return {
+    address,
+    port: dashboard.port || "443",
+    loginUrl: dashboard.pathname === "/" ? "" : dashboard.href,
+  };
 }
 
 export function reportDeployment(clusterType: string): ReportDeployment {
@@ -96,27 +102,19 @@ export function reportDeployment(clusterType: string): ReportDeployment {
 }
 
 export function createReportDraft(clusterType: string, profile?: ClusterConfigProfile): ReportDraft {
-  const deployment = reportDeployment(clusterType);
-  const { minimum, maximum, initial } = REPORT_HOST_COUNTS[deployment];
-  const savedHosts = profile?.hosts ?? [];
-  const hostCount = savedHosts.length ? Math.min(maximum, Math.max(minimum, savedHosts.length)) : initial;
-  const ccvmIp = profile?.ccvmIp || "";
+  const deployment = reportDeployment(profile?.type || clusterType);
+  const ccvmIp = profile && hasIp(profile.ccvmIp) ? profile.ccvmIp : "";
   return {
     project: "ABLESTACK", operator: "", deployment, details: true, directory: "/var/lib/ablestack/reports",
-    timeoutSeconds: "45", ccvmIp: "", allowUntrustedTls: true, masterHost: 0, sharedHostAccount: true, cockpit: account("root"),
-    hosts: Array.from({ length: hostCount }, (_, index) => {
-      const host = reportHost(index);
-      const savedHost = savedHosts[index];
-      if (savedHost) {
-        if (savedHost.hostname.length > 0 && savedHost.hostname.length <= 42) host.endpoint.name = savedHost.hostname;
-        if (hasIp(savedHost.ablecube)) host.endpoint.address = savedHost.ablecube;
-      }
-      return host;
-    }),
+    timeoutSeconds: "45", ccvmIp, allowUntrustedTls: true, masterHost: 0, sharedHostAccount: true, cockpit: account("root"),
+    hosts: (profile?.hosts ?? []).map(({ hostname, ablecube }) => ({
+      endpoint: { ...endpoint(hostname || ablecube), address: hasIp(ablecube) ? ablecube : "" },
+      account: account("root"),
+    })),
     services: {
       glue: { endpoint: endpoint("Glue"), account: account("ablestack") },
-      mold: { endpoint: { ...endpoint("Mold"), address: hasIp(ccvmIp) ? ccvmIp : "" }, account: account("admin") },
-      wall: { endpoint: { ...endpoint("Wall", "ccvm"), settleSeconds: "4" }, account: account("admin") },
+      mold: { endpoint: { ...endpoint("Mold"), address: ccvmIp }, account: account("ablestack") },
+      wall: { endpoint: { ...endpoint("Wall"), address: ccvmIp, settleSeconds: "4" }, account: account("ablestack") },
     },
     dashboards: {}, vmGroup: "", evidence: [],
   };

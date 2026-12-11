@@ -5,11 +5,11 @@ import {
 } from "@patternfly/react-core";
 import {
   REPORT_EVIDENCE_CATEGORIES, REPORT_HOST_COUNTS, REPORT_SELECTORS, REPORT_SERVICES, WALL_DASHBOARDS,
-  buildCaptureReport, buildExistingCaptureReport, captureReportDownload, createReportDraft, generateCaptureReport,
-  reportHost, reportServices, type CaptureReportFormat, type CaptureReportResult, type ReportAccount, type ReportDeployment,
-  type ReportDraft, type ReportEndpoint, type ReportHost,
+  buildCaptureReport, buildExistingCaptureReport, captureReportDownload, createReportDraft, generateCaptureReport, glueReportAddress,
+  reportServices, type CaptureReportFormat, type CaptureReportResult, type ReportAccount, type ReportDeployment,
+  type ReportDraft, type ReportEndpoint, type ReportHost, type ReportService,
 } from "../services/api/capture-report";
-import { fetchClusterConfigProfile } from "../services/api/cluster-config";
+import { fetchClusterConfigProfile, type ClusterConfigProfile } from "../services/api/cluster-config";
 import { fetchStorageCenterUrl } from "../services/api/storage-cluster-status";
 import "./capture-report-modal.scss";
 
@@ -19,7 +19,7 @@ type InputOptions = {
   id: string;
   label: string;
   value: string;
-  onChange: (value: string) => void;
+  onChange?: (value: string) => void;
   required?: boolean;
   type?: "text" | "password" | "number";
   placeholder?: string;
@@ -31,7 +31,7 @@ type InputOptions = {
 
 function Field({ id, label, value, onChange, required, type, ...options }: InputOptions) {
   return <FormGroup label={label} fieldId={id} isRequired={required}>
-    <TextInput id={id} type={type} value={value} onChange={(_, next) => onChange(next)}
+    <TextInput id={id} type={type} value={value} onChange={onChange && ((_, next) => onChange(next))}
       autoComplete={type === "password" ? "new-password" : "off"} {...options} />
   </FormGroup>;
 }
@@ -48,10 +48,10 @@ function PasswordField({ id, label, account, onChange }: AccountProps & { label:
         onChange={(password) => onChange({ ...account, password })} required />;
 }
 
-function AccountOptions({ id, account, onChange }: AccountProps) {
+function AccountOptions({ id, account, onChange, showUsername = true }: AccountProps & { showUsername?: boolean }) {
   return <Grid hasGutter>
-    <GridItem sm={6}><Field id={id + "-username"} label="사용자 이름" value={account.username}
-      onChange={(username) => onChange({ ...account, username })} required /></GridItem>
+    {showUsername && <GridItem sm={6}><Field id={id + "-username"} label="사용자 이름" value={account.username}
+      onChange={(username) => onChange({ ...account, username })} required /></GridItem>}
     <GridItem><Checkbox id={id + "-use-password-env"} label="비밀번호 환경 변수 사용"
       description={account.usePasswordEnv ? "보고서 실행 프로세스에 전달되는 환경 변수의 이름을 입력하세요." : undefined}
       isChecked={account.usePasswordEnv} onChange={(_, usePasswordEnv) => onChange({ ...account, usePasswordEnv })} /></GridItem>
@@ -63,19 +63,21 @@ function AddressField({ id, label, target, defaultPort, onChange }: {
   label?: string;
   target: ReportEndpoint;
   defaultPort: string;
-  onChange: (endpoint: ReportEndpoint) => void;
+  onChange?: (endpoint: ReportEndpoint) => void;
 }) {
   const byUrl = target.source === "url";
   return <Field id={id + "-address"} label={(label || target.name) + (byUrl ? " 접속 URL" : " IP")}
-    value={target.address} placeholder={byUrl ? "https://192.0.2.10:" + defaultPort + "/" : "192.0.2.10"}
-    onChange={(address) => onChange({ ...target, address })} required />;
+    value={target.address} readOnly={!onChange} required={!!onChange}
+    placeholder={onChange ? (byUrl ? "https://192.0.2.10:" + defaultPort + "/" : "192.0.2.10") : undefined}
+    onChange={onChange && ((address) => onChange({ ...target, address }))} />;
 }
 
-function EndpointOptions({ id, target, onChange, defaultPort, allowCcvm = false, cockpitTarget = false }: {
+function EndpointOptions({ id, target, onChange, defaultPort, defaultIp = "", allowCcvm = false, cockpitTarget = false }: {
   id: string;
   target: ReportEndpoint;
   onChange: (endpoint: ReportEndpoint) => void;
   defaultPort: string;
+  defaultIp?: string;
   allowCcvm?: boolean;
   cockpitTarget?: boolean;
 }) {
@@ -92,7 +94,8 @@ function EndpointOptions({ id, target, onChange, defaultPort, allowCcvm = false,
       <GridItem sm={6}>
         <FormGroup label="접속 주소 방식" fieldId={id + "-source"}>
           <FormSelect id={id + "-source"} value={target.source}
-            onChange={(_, source) => onChange({ ...target, source: source as ReportEndpoint["source"], address: "" })}>
+            onChange={(_, source) => onChange({ ...target, source: source as ReportEndpoint["source"],
+              address: source === "ip" ? defaultIp : "" })}>
             {allowCcvm && <FormSelectOption value="ccvm" label="CCVM 기본 주소 사용" />}
             <FormSelectOption value="ip" label="IP와 포트 지정" />
             <FormSelectOption value="url" label="전체 URL 지정" />
@@ -125,77 +128,82 @@ function EndpointOptions({ id, target, onChange, defaultPort, allowCcvm = false,
 
 export default function CaptureReportModal({ clusterType, onClose }: { clusterType: string; onClose: () => void }) {
   const [draft, setDraft] = React.useState(() => createReportDraft(clusterType));
+  const [profile, setProfile] = React.useState<ClusterConfigProfile | null>();
   const [source, setSource] = React.useState("form");
   const [sitePath, setSitePath] = React.useState("");
-  const [hostCount, setHostCount] = React.useState(() => String(draft.hosts.length));
   const [report, setReport] = React.useState<CaptureReportResult | null>(null);
   const [downloadLinks, setDownloadLinks] = React.useState<Partial<Record<CaptureReportFormat, string>>>({});
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
-  const edited = React.useRef(false);
+  const editedAddresses = React.useRef(new Set<ReportService>());
   const services = reportServices(draft.deployment);
-  const hostCounts = REPORT_HOST_COUNTS[draft.deployment];
+  const hostCount = draft.hosts.length;
+  const supportsHostCount = (kind: ReportDeployment) => {
+    const { minimum, maximum } = REPORT_HOST_COUNTS[kind];
+    return hostCount >= minimum && hostCount <= maximum;
+  };
+  const hostError = profile === undefined ? "" : !hostCount ? "저장된 클러스터 구성에서 Cube 호스트 정보를 읽을 수 없습니다."
+    : draft.hosts.some(({ endpoint }) => endpoint.source === "ip" && !endpoint.address) ? "클러스터 구성 파일의 Cube 관리 IP를 확인해 주세요."
+      : !supportsHostCount(draft.deployment) ? "저장된 Cube 호스트 수와 구축 유형을 확인해 주세요." : "";
 
   const { pptx: pptxLink, docx: wordLink } = downloadLinks;
   React.useEffect(() => () => { if (pptxLink) URL.revokeObjectURL(pptxLink); }, [pptxLink]);
   React.useEffect(() => () => { if (wordLink) URL.revokeObjectURL(wordLink); }, [wordLink]);
   React.useEffect(() => {
     let active = true;
-    void fetchClusterConfigProfile().then((profile) => {
-      if (!active || edited.current) return;
-      const suggested = createReportDraft(clusterType, profile);
-      setDraft((previous) => ({ ...suggested, services: { ...suggested.services, glue: previous.services.glue } }));
-      setHostCount(String(suggested.hosts.length));
-    }).catch(() => { /* Manual entry remains available. */ });
-    if (clusterType === "ablestack-hci" || clusterType === "ablestack-hci-filesystem") {
-      void fetchStorageCenterUrl().then((url) => {
-        if (!active || edited.current) return;
-        setDraft((previous) => ({
-          ...previous, services: { ...previous.services, glue: {
-            ...previous.services.glue, endpoint: { ...previous.services.glue.endpoint, source: "url", address: url },
-          } },
-        }));
-      }).catch(() => { /* The active dashboard address can also be entered directly. */ });
-    }
+    void fetchClusterConfigProfile().then((saved) => {
+      if (!active) return;
+      const defaults = createReportDraft(clusterType, saved);
+      setDraft((previous) => {
+        const { mold, wall } = previous.services;
+        return {
+          ...previous, deployment: defaults.deployment, ccvmIp: previous.ccvmIp || defaults.ccvmIp,
+          hosts: defaults.hosts.map((host) => ({ ...host, endpoint: { ...host.endpoint, allowUntrustedTls: previous.allowUntrustedTls } })),
+          services: {
+            ...previous.services,
+            mold: editedAddresses.current.has("mold") ? mold : { ...mold, endpoint: { ...mold.endpoint, address: defaults.ccvmIp } },
+            wall: editedAddresses.current.has("wall") ? wall : { ...wall, endpoint: { ...wall.endpoint, address: defaults.ccvmIp } },
+          },
+        };
+      });
+      setProfile(saved);
+    }).catch(() => { if (active) setProfile(null); });
     return () => { active = false; };
   }, [clusterType]);
+  React.useEffect(() => {
+    if (draft.deployment !== "hci") return;
+    let active = true;
+    void fetchStorageCenterUrl().then((url) => {
+      const defaults = glueReportAddress(url);
+      if (!active) return;
+      setDraft((previous) => {
+        if (editedAddresses.current.has("glue")) return previous;
+        const { glue } = previous.services;
+        return { ...previous, services: { ...previous.services, glue: {
+          ...glue, endpoint: { ...glue.endpoint, ...defaults, port: glue.endpoint.port || defaults.port,
+            loginUrl: glue.endpoint.loginUrl || defaults.loginUrl },
+        } } };
+      });
+    }).catch(() => { /* The active Glue IP can also be entered directly. */ });
+    return () => { active = false; };
+  }, [draft.deployment]);
 
   const update = <K extends keyof ReportDraft>(key: K, value: ReportDraft[K]) => {
-    edited.current = true;
     setDraft((previous) => ({ ...previous, [key]: value }));
   };
   const updateHost = (index: number, host: ReportHost) => update("hosts", draft.hosts.map((item, i) => i === index ? host : item));
-  const updateService = (kind: keyof ReportDraft["services"], service: ReportHost) =>
-    update("services", { ...draft.services, [kind]: service });
-  const resizeHosts = (value: string) => {
-    edited.current = true;
-    setHostCount(value);
-    const count = Number(value);
-    if (!/^\d+$/.test(value) || count < hostCounts.minimum || count > hostCounts.maximum) return;
-    setDraft((previous) => ({
-      ...previous, hosts: Array.from({ length: count }, (_, index) => previous.hosts[index] ?? reportHost(index, previous.allowUntrustedTls)),
-      masterHost: previous.masterHost < count ? previous.masterHost : 0,
-    }));
-  };
-  const changeDeployment = (deployment: ReportDeployment) => {
-    edited.current = true;
-    const untouched = draft.hosts.length === hostCounts.initial
-      && draft.hosts.every(({ endpoint, account }, index) =>
-        !endpoint.address && endpoint.name === reportHost(index).endpoint.name && !account.password && !account.passwordEnv);
-    const { minimum, maximum, initial } = REPORT_HOST_COUNTS[deployment];
-    const count = untouched ? initial : Math.min(maximum, Math.max(minimum, draft.hosts.length));
-    setHostCount(String(count));
-    setDraft((previous) => ({
-      ...previous, deployment, hosts: Array.from({ length: count }, (_, index) => previous.hosts[index] ?? reportHost(index, previous.allowUntrustedTls)),
-      masterHost: previous.masterHost < count ? previous.masterHost : 0,
-    }));
+  const updateService = (kind: ReportService, service: ReportHost) => {
+    const previous = draft.services[kind].endpoint;
+    if (service.endpoint.source !== previous.source || service.endpoint.address !== previous.address) {
+      editedAddresses.current.add(kind);
+    }
+    setDraft((current) => ({ ...current, services: { ...current.services, [kind]: service } }));
   };
 
   const activeTargets = [...draft.hosts, ...services.map((kind) => draft.services[kind])];
   const allowedTargets = activeTargets.filter(({ endpoint }) => endpoint.allowUntrustedTls).length;
   const allTargetsAllowTls = allowedTargets === 0 ? false : allowedTargets === activeTargets.length ? true : null;
   const updateTls = (allowUntrustedTls: boolean) => {
-    edited.current = true;
     setDraft((previous) => {
       const change = (target: ReportHost) => ({ ...target, endpoint: { ...target.endpoint, allowUntrustedTls } });
       const { glue, mold, wall } = previous.services;
@@ -233,14 +241,10 @@ export default function CaptureReportModal({ clusterType, onClose }: { clusterTy
 
   const create = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (busy || report) return;
-    edited.current = true;
+    if (busy || report || (source === "form" && (profile === undefined || hostError))) return;
     setError("");
     setBusy(true);
     try {
-      if (source === "form" && (!/^\d+$/.test(hostCount) || Number(hostCount) !== draft.hosts.length)) {
-        throw new Error("Cube 호스트 수를 확인해 주세요.");
-      }
       const request = source === "existing" ? buildExistingCaptureReport(draft.directory, sitePath, draft.operator) : buildCaptureReport(draft);
       const generated = await generateCaptureReport(request);
       clearSecrets();
@@ -296,11 +300,11 @@ export default function CaptureReportModal({ clusterType, onClose }: { clusterTy
                   onChange={(value) => update("project", value)} required /></GridItem>
                 <GridItem sm={4}>
                   <FormGroup label="구축 유형" fieldId="capture-report-type" isRequired>
-                    <FormSelect id="capture-report-type" value={draft.deployment}
-                      onChange={(_, value) => changeDeployment(value as ReportDeployment)}>
-                      <FormSelectOption value="hci" label="HCI" />
-                      <FormSelectOption value="vm" label="VM" />
-                      <FormSelectOption value="standalone" label="Standalone" />
+                    <FormSelect id="capture-report-type" value={draft.deployment} isDisabled={profile === undefined}
+                      onChange={(_, value) => update("deployment", value as ReportDeployment)}>
+                      <FormSelectOption value="hci" label="HCI" isDisabled={!supportsHostCount("hci")} />
+                      <FormSelectOption value="vm" label="VM" isDisabled={!supportsHostCount("vm")} />
+                      <FormSelectOption value="standalone" label="Standalone" isDisabled={!supportsHostCount("standalone")} />
                     </FormSelect>
                   </FormGroup>
                 </GridItem>
@@ -310,12 +314,12 @@ export default function CaptureReportModal({ clusterType, onClose }: { clusterTy
           {source === "form" && <>
             <section className="ct-capture-report__section">
               <Content component="h3">Cube 호스트</Content>
+              {profile === undefined && <Content component="p">Cube 호스트 정보를 불러오는 중입니다.</Content>}
+              {hostError && <Alert isInline variant="warning" title={hostError} />}
               <Grid hasGutter>
-                <GridItem sm={6}><Field id="capture-report-host-count"
-                  label={draft.deployment === "standalone" ? "Cube 호스트 수" : `Cube 호스트 수 (최소 ${hostCounts.minimum}대)`}
-                  type="number" value={hostCount} min={hostCounts.minimum} max={hostCounts.maximum}
-                  readOnly={draft.deployment === "standalone"} onChange={resizeHosts} required /></GridItem>
-                {draft.sharedHostAccount && <GridItem sm={6}>
+                {profile && <GridItem sm={6}><Field id="capture-report-host-count" label="Cube 호스트 수"
+                  value={String(hostCount)} readOnly /></GridItem>}
+                {hostCount > 0 && draft.sharedHostAccount && <GridItem sm={6}>
                   <PasswordField id="capture-report-common" label={draft.hosts.length === 1 ? "Cube 비밀번호" : "Cube 공통 비밀번호"}
                     account={draft.cockpit} onChange={(account) => update("cockpit", account)} />
                 </GridItem>}
@@ -323,7 +327,7 @@ export default function CaptureReportModal({ clusterType, onClose }: { clusterTy
                   const id = "capture-report-cube-" + (index + 1);
                   return <React.Fragment key={id}>
                     <GridItem sm={6}><AddressField id={id} target={host.endpoint} defaultPort="19090"
-                      onChange={(endpoint) => updateHost(index, { ...host, endpoint })} /></GridItem>
+                      onChange={host.endpoint.source === "url" ? (endpoint) => updateHost(index, { ...host, endpoint }) : undefined} /></GridItem>
                     {!draft.sharedHostAccount && <GridItem sm={6}>
                       <PasswordField id={id} label={host.endpoint.name + " 비밀번호"} account={host.account}
                         onChange={(account) => updateHost(index, { ...host, account })} />
@@ -338,13 +342,17 @@ export default function CaptureReportModal({ clusterType, onClose }: { clusterTy
                 {services.map((kind) => {
                   const id = "capture-report-" + kind;
                   const service = draft.services[kind];
+                  const name = REPORT_SERVICES[kind].name;
                   const usesCcvm = service.endpoint.source === "ccvm";
+                  const mold = draft.services.mold.endpoint;
+                  const target = usesCcvm ? { ...service.endpoint, address: draft.ccvmIp || (mold.source === "ip" ? mold.address : "") }
+                    : service.endpoint;
                   return <React.Fragment key={kind}>
-                    {!usesCcvm && <GridItem sm={6}><AddressField id={id} label={kind === "mold" && !draft.ccvmIp.trim() &&
-                        draft.services.wall.endpoint.source === "ccvm" ? "Mold·Wall 공용 CCVM" : REPORT_SERVICES[kind].name}
-                      target={service.endpoint} defaultPort={REPORT_SERVICES[kind].port}
-                      onChange={(endpoint) => updateService(kind, { ...service, endpoint })} /></GridItem>}
-                    <GridItem sm={6}><PasswordField id={id} label={REPORT_SERVICES[kind].name + " 비밀번호"}
+                    <GridItem sm={4}><AddressField id={id} label={name} target={target} defaultPort={REPORT_SERVICES[kind].port}
+                      onChange={usesCcvm ? undefined : (endpoint) => updateService(kind, { ...service, endpoint })} /></GridItem>
+                    <GridItem sm={4}><Field id={id + "-username"} label={name + " ID"} value={service.account.username}
+                      onChange={(username) => updateService(kind, { ...service, account: { ...service.account, username } })} required /></GridItem>
+                    <GridItem sm={4}><PasswordField id={id} label={name + " 비밀번호"}
                       account={service.account} onChange={(account) => updateService(kind, { ...service, account })} /></GridItem>
                   </React.Fragment>;
                 })}
@@ -356,10 +364,7 @@ export default function CaptureReportModal({ clusterType, onClose }: { clusterTy
             <div className="ct-capture-report__section">
               <Grid hasGutter>
                 <GridItem sm={6}><FormGroup label="보고서 설정 방식" fieldId="capture-report-source">
-                  <FormSelect id="capture-report-source" value={source} onChange={(_, value) => {
-                    edited.current = true;
-                    setSource(value);
-                  }}>
+                  <FormSelect id="capture-report-source" value={source} onChange={(_, value) => setSource(value)}>
                     <FormSelectOption value="form" label="새로 입력" />
                     <FormSelectOption value="existing" label="기존 site.json 사용" />
                   </FormSelect>
@@ -395,13 +400,13 @@ export default function CaptureReportModal({ clusterType, onClose }: { clusterTy
                   <summary>Cube 접속 설정</summary>
                   {draft.hosts.length > 1 && <Checkbox id="capture-report-common-account" label="모든 Cube 호스트에 같은 계정 사용"
                     isChecked={draft.sharedHostAccount} onChange={(_, checked) => update("sharedHostAccount", checked)} />}
-                  {draft.sharedHostAccount && <AccountOptions id="capture-report-common" account={draft.cockpit}
+                  {hostCount > 0 && draft.sharedHostAccount && <AccountOptions id="capture-report-common" account={draft.cockpit}
                     onChange={(account) => update("cockpit", account)} />}
                   {draft.hosts.map((host, index) => {
                     const id = "capture-report-cube-" + (index + 1);
                     return <details key={id} className="ct-capture-report__details">
                       <summary>{host.endpoint.name || "Cube " + (index + 1)}</summary>
-                      <EndpointOptions id={id} target={host.endpoint} defaultPort="19090" cockpitTarget
+                      <EndpointOptions id={id} target={host.endpoint} defaultPort="19090" defaultIp={profile?.hosts[index]?.ablecube} cockpitTarget
                         onChange={(endpoint) => updateHost(index, { ...host, endpoint })} />
                       {!draft.sharedHostAccount && <AccountOptions id={id} account={host.account}
                         onChange={(account) => updateHost(index, { ...host, account })} />}
@@ -416,8 +421,9 @@ export default function CaptureReportModal({ clusterType, onClose }: { clusterTy
                     return <details className="ct-capture-report__details" key={kind}>
                       <summary>{REPORT_SERVICES[kind].name}</summary>
                       <EndpointOptions id={id} target={service.endpoint} defaultPort={REPORT_SERVICES[kind].port}
+                        defaultIp={kind === "glue" ? undefined : profile?.ccvmIp}
                         allowCcvm={kind === "wall"} onChange={(endpoint) => updateService(kind, { ...service, endpoint })} />
-                      <AccountOptions id={id} account={service.account}
+                      <AccountOptions id={id} account={service.account} showUsername={false}
                         onChange={(account) => updateService(kind, { ...service, account })} />
                       {kind === "wall" && draft.details && <details className="ct-capture-report__details">
                         <summary>Wall 상세 대시보드</summary>
@@ -465,7 +471,8 @@ export default function CaptureReportModal({ clusterType, onClose }: { clusterTy
       </Form>}
     </ModalBody>
     <ModalFooter>
-      {!report && <Button type="submit" form="capture-report-form" isLoading={busy} isDisabled={busy}>보고서 생성</Button>}
+      {!report && <Button type="submit" form="capture-report-form" isLoading={busy}
+        isDisabled={busy || (source === "form" && (profile === undefined || !!hostError))}>보고서 생성</Button>}
       <Button variant="link" onClick={onClose} isDisabled={busy}>닫기</Button>
     </ModalFooter>
   </Modal>;

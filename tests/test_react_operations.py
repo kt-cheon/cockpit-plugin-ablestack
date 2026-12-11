@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'python/react_bridge'))
 sys.path.insert(0, str(ROOT / 'python/vm'))
 import operations
+import guest_ssh
 import tasks
 import workflows
 import mold
@@ -251,13 +252,57 @@ class OperationTests(unittest.TestCase):
             license_file = Path(directory) / 'license'
             license_file.write_bytes(b'fixture')
             a.tool.return_value = {'code': '200', 'val': {'status': 'active', 'file_path': str(license_file)}}
-            with patch.object(workflows, 'wait_ready') as wait:
+            with patch.object(workflows, 'wait_ready') as wait, patch.object(workflows, 'sync_known_hosts') as sync:
                 self.assertEqual(workflows.apply_license(a, ['ccvm']), {'code': 200})
         wait.assert_called_once_with(a, 'ccvm-mngt')
+        sync.assert_called_once_with(a, required=('ccvm',))
         a.tool.assert_called_once_with('license/register_license.py', ['--status'], target=None, timeout=3600)
         a.command.assert_called_once_with(
             ['python3', '-', '--license-content', 'Zml4dHVyZQ==', '--original-filename', 'license'],
             target='ccvm-mngt', timeout=3600, stdin=(ROOT / 'python/license/register_license.py').read_bytes())
+
+    def test_scvm_deployment_waits_for_the_guest_before_registering_ssh_keys(self):
+        a = adapter()
+        reporter = Mock()
+        reporter.step.side_effect = lambda _name, _label, action: action()
+        with patch.multiple(workflows, scvm_prepare=Mock(return_value={'code': 200}),
+                            wait_ready=Mock(), sync_known_hosts=Mock()):
+            order = Mock()
+            for name in ('scvm_prepare', 'wait_ready', 'sync_known_hosts'):
+                order.attach_mock(getattr(workflows, name), name)
+            workflows.deploy(a, {'only': ['scvm_prepare'], 'scvm_by_host': {'cube1': {}}}, reporter)
+        self.assertEqual([entry[0] for entry in order.mock_calls], ['scvm_prepare', 'wait_ready', 'sync_known_hosts'])
+        self.assertEqual(order.mock_calls[1].args, (a, 'scvm1'))
+        self.assertEqual(order.mock_calls[2].kwargs, {'required': ('scvm1',)})
+
+    def test_vm_ssh_host_key_rotation_preserves_unrelated_entries_and_contextual_aliases(self):
+        from base64 import b64encode
+
+        kind = 'ssh-ed25519'
+        def identity(port, tag):
+            key = b64encode(len(kind).to_bytes(4, 'big') + kind.encode() + tag).decode()
+            return {'ports': [port], 'keys': [(kind, key)]}
+
+        addresses = {'scvm1': ['192.0.2.11', '198.51.100.11'], 'scvm2': ['192.0.2.12']}
+        prior = 'unrelated.example ' + kind + ' independent-key\n'
+        hosts = '192.0.2.11 scvm1-mngt\n198.51.100.11 scvm scvm1\n192.0.2.12 scvm2\n'
+        first = identity(22, b'first')
+        second = identity(2222, b'second')
+        registered = guest_ssh.merge_known_hosts(prior, hosts, addresses, {'scvm1': first, 'scvm2': second})
+        self.assertIn(',scvm,scvm1,scvm1-mngt ', registered)
+        self.assertIn('[scvm2]:2222 ', registered)
+        self.assertEqual(guest_ssh.merge_known_hosts(registered, hosts, addresses, {}), registered)
+
+        rotated = identity(2222, b'rotated')
+        new_hosts = hosts.replace('scvm scvm1', 'scvm1').replace('scvm2\n', 'scvm scvm2\n')
+        result = guest_ssh.merge_known_hosts(registered, new_hosts, addresses, {'scvm2': rotated})
+        self.assertTrue(result.startswith(prior))
+        self.assertIn(first['keys'][0][1], result)
+        self.assertNotIn(',scvm,', result)
+        new_entry = next(line for line in result.splitlines() if line.endswith('ablestack-vm:scvm2'))
+        self.assertIn('[scvm]:2222', new_entry.split()[0].split(','))
+        self.assertNotIn(second['keys'][0][1], result)
+        self.assertIn(rotated['keys'][0][1], result)
 
     def test_internal_time_servers_never_point_to_the_current_host(self):
         result = workflows.chrony_settings('server old.pool iburst\nrtcsync\n', ['10.0.0.1', '10.0.0.2', '10.0.0.2'], ['10.0.0.1'], 'master')

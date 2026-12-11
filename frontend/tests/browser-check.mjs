@@ -121,6 +121,15 @@ try {
               response = {code:200, job:{...task}};
             }
             if (request.path === '/api/v1/cube/license' && request.body.action === 'register') response = { code: 200, val: 'registered' };
+            if (window.__ccvmLifecycleFixture && request.path === '/api/v1/cube/ccvm/lifecycle' &&
+                ['start', 'stop'].includes(request.body.action)) {
+              const running = request.body.action === 'start';
+              Object.assign(window.__responses['/api/v1/cube/infrastructure/status'].val, {
+                health: running ? 'ok' : 'warn', resource_started: running,
+                ccvm_role: running ? 'Started' : 'Stopped', ccvm_running_node: running ? 'ablecube1' : '',
+              });
+              response = {code: 200};
+            }
             if (request.path === '/api/v1/cube/system/config' && request.method === 'POST') response = { code: 200 };
             if (request.path === '/api/v1/cube/local/manage') response = {code: 200, val: 'fixture local storage configured'};
             if (request.path === '/api/v1/cube/scvm/reconfigure-plan') {
@@ -165,10 +174,6 @@ try {
         ['ROOT 디스크 사용량', 'NFS 디스크 사용량', 'Wall 디스크 사용량']);
       const storageVm = page.locator('.ct-status-card').filter({ hasText: '스토리지센터 가상머신 상태' });
       await storageVm.getByText('ROOT 디스크 사용량', { exact: true }).waitFor();
-      const hostCluster = page.locator('.ct-status-card').filter({ hasText: '호스트 클러스터 상태' });
-      const hostInfo = hostCluster.locator('.ct-status-card__info-grid > .ct-status-card__info-item');
-      assert.deepEqual(await hostInfo.locator('.ct-status-card__info-label').allTextContents(),
-        ['클러스터 상태', '노드 구성', 'CCVM 실행 노드', '클러스터 마스터 노드(DC)']);
     }
     assert.equal(await page.getByRole('button', { name: '카드 메뉴 열기' }).count(), product === 'scvm' ? 0 : expectedCards, 'host status card operation menus are available');
     await page.getByRole('button', { name: '라이선스 관리', exact: true }).click();
@@ -297,12 +302,71 @@ try {
         const hostCard = page.locator('.ct-status-card').filter({hasText: '호스트 클러스터 상태'});
         await hostCard.getByText('Host Cluster', {exact: true}).waitFor();
         await hostCard.getByText('호스트 클러스터 상태가 Health OK입니다.', {exact: true}).waitFor();
+        const hostSummary = hostCard.locator('.ct-status-card__host-summary').first();
+        assert.deepEqual(await hostSummary.locator('.ct-status-card__info-label').allTextContents(),
+          ['클러스터 상태', '온라인 노드', 'CCVM 상태']);
+        await hostSummary.getByText('3 / 3', {exact: true}).waitFor();
+        await hostSummary.getByText('실행 중', {exact: true}).waitFor();
+        const nodes = hostCard.getByRole('table', {name: '노드 구성'});
+        await nodes.getByText('ablecube3', {exact: true}).waitFor();
+        assert.deepEqual(await nodes.getByRole('columnheader').allTextContents(), ['호스트명', '클러스터 IP', '상태', '역할']);
+        const firstNodeIp = product === 'ablestack-vm' ? '10.10.31.1' : '100.100.12.1';
+        assert.deepEqual(await nodes.getByRole('row').filter({hasText: 'ablecube1'}).getByRole('cell').allTextContents(),
+          ['ablecube1', firstNodeIp, '온라인', 'CCVM 실행']);
+        await nodes.getByRole('row').filter({hasText: 'ablecube2'}).getByText('클러스터 마스터(DC)', {exact: true}).waitFor();
+
+        const hostDetails = hostCard.locator('.ct-status-card__host-details');
+        assert.equal(await hostDetails.evaluate(element => element.open), false);
+        const detailsToggle = hostDetails.locator('summary');
+        await detailsToggle.click();
+        await hostDetails.getByText('Pacemaker', {exact: true}).waitFor();
+        await hostDetails.getByText('Corosync', {exact: true}).waitFor();
+        assert.equal(await hostDetails.getByText('등록된 펜싱 장치 없음', {exact: true}).count(), 0);
+        if (product === 'ablestack-vm') {
+          await hostDetails.getByText('활성화', {exact: true}).waitFor();
+          const fencing = hostDetails.getByRole('table', {name: '펜싱 장치', exact: true});
+          assert.deepEqual(await fencing.getByRole('columnheader').allTextContents(), ['펜싱 장치', '에이전트', '실행 호스트', '상태']);
+          assert.deepEqual(await fencing.getByRole('row').filter({hasText: 'fence-ablecube1'}).getByRole('cell').allTextContents(),
+            ['fence-ablecube1', 'fence_ipmilan', 'ablecube2', '실행 중']);
+        } else {
+          await hostDetails.getByText('비활성화', {exact: true}).waitFor();
+          assert.equal(await hostDetails.getByRole('table', {name: '펜싱 장치', exact: true}).count(), 0);
+        }
+        await detailsToggle.click();
+
         await hostCard.getByRole('button', {name: '카드 메뉴 열기'}).click();
         const hostMenu = page.locator('.ct-status-card__dropdown').filter({hasText: '클라우드센터 클러스터 클린업'});
         await hostMenu.waitFor();
         assert.equal(await hostMenu.getByText(/SSH (포트|Port) 변경|모니터링센터 수집 정보 업데이트/).count(), 0);
-        await page.keyboard.press('Escape');
-        await hostMenu.waitFor({state: 'hidden'});
+        if (product === 'hci') {
+          await page.evaluate(() => { window.__ccvmLifecycleFixture = true; });
+          const start = hostMenu.getByRole('menuitem', {name: '클라우드센터VM 시작', exact: true});
+          const stop = hostMenu.getByRole('menuitem', {name: '클라우드센터VM 정지', exact: true});
+          assert.equal(await start.isDisabled(), true);
+          await stop.click();
+          const stopDialog = page.getByRole('dialog', {name: '클라우드센터VM 정지', exact: true});
+          await stopDialog.getByRole('button', {name: '실행', exact: true}).click();
+          await stopDialog.getByRole('button', {name: '완료', exact: true}).click();
+          await hostCard.getByText('호스트 클러스터 상태가 Health Warn입니다.', {exact: true}).waitFor();
+          await hostSummary.getByText('정지', {exact: true}).waitFor();
+          await hostCard.getByRole('button', {name: '카드 메뉴 열기'}).click();
+          assert.equal(await start.isEnabled(), true);
+          assert.equal(await stop.isDisabled(), true);
+          await start.click();
+          const startDialog = page.getByRole('dialog', {name: '클라우드센터VM 시작', exact: true});
+          await startDialog.getByRole('button', {name: '실행', exact: true}).click();
+          await startDialog.getByRole('button', {name: '완료', exact: true}).click();
+          await hostCard.getByText('호스트 클러스터 상태가 Health OK입니다.', {exact: true}).waitFor();
+          const actions = await page.evaluate(() => {
+            delete window.__ccvmLifecycleFixture;
+            return window.__requests.filter(({request}) => request.path === '/api/v1/cube/ccvm/lifecycle')
+              .map(({request}) => request.body.action);
+          });
+          assert.deepEqual(actions, ['stop', 'start']);
+        } else {
+          await page.keyboard.press('Escape');
+          await hostMenu.waitFor({state: 'hidden'});
+        }
       }
       if (product === 'hci') {
         await menuTrigger.click();
@@ -315,11 +379,22 @@ try {
         const advancedToggle = reportAdvanced.locator(':scope > summary');
         const reportPassword = (target) => captureReport.locator('#capture-report-' + target + '-password');
         await page.waitForFunction(() => document.querySelector('#capture-report-cube-1-address')?.value === '10.10.12.1' &&
-          document.querySelector('#capture-report-glue-address')?.value === 'https://10.10.12.10:18443/');
+          document.querySelector('#capture-report-glue-address')?.value === '10.10.12.10');
         assert.equal(await reportAdvanced.evaluate((node) => node.open), false);
         assert.equal(await captureReport.locator('#capture-report-directory').isVisible(), false);
         assert.equal(await captureReport.locator('#capture-report-common-username').isVisible(), false);
+        assert.equal(await reportHostCount.inputValue(), '3');
+        assert.equal(await reportHostCount.evaluate(input => input.readOnly), true);
+        for (const index of [1, 2, 3]) {
+          const address = captureReport.locator('#capture-report-cube-' + index + '-address');
+          assert.equal(await address.inputValue(), '10.10.12.' + index);
+          assert.equal(await address.evaluate(input => input.readOnly), true);
+        }
         assert.equal(await captureReport.locator('#capture-report-mold-address').inputValue(), '10.10.31.10');
+        assert.equal(await captureReport.locator('#capture-report-wall-address').inputValue(), '10.10.31.10');
+        for (const center of ['glue', 'mold', 'wall']) {
+          assert.equal(await captureReport.locator('#capture-report-' + center + '-username').inputValue(), 'ablestack');
+        }
         await page.screenshot({path: path.join(captures, 'capture-report-basic.png')});
         for (const target of ['common', 'glue', 'mold', 'wall']) await reportPassword(target).fill('fixture-' + target);
         await captureReport.getByRole('button', {name: '보고서 생성', exact: true}).click();
@@ -330,8 +405,10 @@ try {
         assert.equal(basicRequest.config.operator, undefined);
         assert.equal(basicRequest.config.hosts.length, 3);
         assert.equal(basicRequest.config.hosts[0].ip, '10.10.12.1');
-        assert.equal(basicRequest.config.services.glue.url, 'https://10.10.12.10:18443/');
-        assert.equal(basicRequest.config.services.wall.ip, undefined);
+        assert.equal(basicRequest.config.services.glue.ip, '10.10.12.10');
+        assert.equal(basicRequest.config.services.glue.port, 18443);
+        assert.equal(basicRequest.config.services.mold.ip, '10.10.31.10');
+        assert.equal(basicRequest.config.services.wall.ip, '10.10.31.10');
         await captureReport.getByRole('button', {name: '닫기', exact: true}).click();
         await captureReport.waitFor({state: 'hidden'});
 
@@ -341,33 +418,14 @@ try {
         await advancedToggle.click();
         await page.screenshot({path: path.join(captures, 'capture-report-advanced.png')});
         assert.equal(await reportHostCount.inputValue(), '3');
-        await reportHostCount.fill('2');
-        assert.equal(await reportHostCount.evaluate(input => input.validity.rangeUnderflow), true);
         const reportTls = captureReport.locator('#capture-report-common-tls');
         assert.equal(await reportTls.isChecked(), true);
         await reportTls.uncheck();
-        await reportType.selectOption('standalone');
-        assert.equal(await reportHostCount.inputValue(), '1');
-        assert.equal(await reportHostCount.evaluate(input => input.readOnly), true);
-        assert.equal(await captureReport.locator('#capture-report-glue-address').count(), 0);
-        assert.equal(await captureReport.locator('#capture-report-common-account').count(), 0);
-        assert.equal(await captureReport.locator('#capture-report-master').count(), 0);
-        await firstCubeAddress.fill('192.0.2.11');
-        await reportType.selectOption('hci');
-        assert.equal(await reportHostCount.inputValue(), '3');
-        assert.equal(await captureReport.locator('#capture-report-cube-3-address').count(), 1);
-        assert.equal(await firstCubeAddress.inputValue(), '192.0.2.11');
-        await reportType.selectOption('standalone');
-        assert.equal(await reportHostCount.inputValue(), '1');
-        assert.equal(await captureReport.locator('#capture-report-cube-2-address').count(), 0);
-        assert.equal(await firstCubeAddress.inputValue(), '192.0.2.11');
+        assert.equal(await reportType.locator('option[value="standalone"]').isDisabled(), true);
         await reportType.selectOption('vm');
-        assert.equal(await reportHostCount.inputValue(), '1');
-        assert.equal(await reportHostCount.evaluate(input => input.validity.rangeUnderflow), false);
-        await reportHostCount.fill('0');
-        assert.equal(await reportHostCount.evaluate(input => input.validity.rangeUnderflow), true);
-        await reportHostCount.fill('2');
-        assert.equal(await reportHostCount.inputValue(), '2');
+        assert.equal(await reportHostCount.inputValue(), '3');
+        assert.equal(await firstCubeAddress.inputValue(), '10.10.12.1');
+        assert.equal(await captureReport.locator('#capture-report-glue-address').count(), 0);
         await captureReport.locator('summary').filter({hasText: /^Cube 접속 설정$/}).click();
         await captureReport.locator('#capture-report-common-account').uncheck();
         assert.equal(await captureReport.locator('#capture-report-common-password').count(), 0);
@@ -375,18 +433,19 @@ try {
         await captureReport.locator('#capture-report-operator').fill('Fixture Operator');
         await captureReport.locator('#capture-report-directory').fill('/var/tmp/fixture report');
         await captureReport.locator('#capture-report-master').selectOption('1');
-        await firstCubeAddress.fill('192.0.2.11');
         await captureReport.locator('#capture-report-cube-1-password').fill('fixture-host-1');
         await captureReport.locator('summary').filter({hasText: /^ablecube2$/}).click();
-        await captureReport.locator('#capture-report-cube-2-address').fill('192.0.2.12');
         await captureReport.locator('#capture-report-cube-2-password').fill('fixture-host-2');
+        await captureReport.locator('#capture-report-cube-3-password').fill('fixture-host-3');
         assert.equal(await captureReport.locator('#capture-report-cube-2-tls').isChecked(), false);
         await captureReport.locator('#capture-report-cube-2-tls').check();
         await captureReport.locator('#capture-report-mold-address').fill('192.0.2.32');
         await captureReport.locator('#capture-report-mold-password').fill('fixture-mold');
+        await captureReport.locator('#capture-report-wall-address').fill('192.0.2.33');
+        await captureReport.locator('#capture-report-wall-username').fill('wall-operator');
         await captureReport.locator('summary').filter({hasText: /^센터 접속 설정$/}).click();
         await captureReport.locator('summary').filter({hasText: /^Wall$/}).click();
-        assert.equal(await captureReport.locator('#capture-report-wall-address').count(), 0);
+        assert.equal(await captureReport.locator('#capture-report-wall-address').inputValue(), '192.0.2.33');
         await captureReport.locator('#capture-report-wall-use-password-env').check();
         assert.equal(await captureReport.locator('#capture-report-wall-password').count(), 0);
         await captureReport.locator('#capture-report-wall-password-env').fill('FIXTURE_WALL_PASSWORD');
@@ -403,8 +462,11 @@ try {
         assert.equal(captureRequest.config.operator, 'Fixture Operator');
         assert.equal(captureRequest.config.accounts.cockpit_1.password, 'fixture-host-1');
         assert.equal(captureRequest.config.accounts.cockpit_2.password, 'fixture-host-2');
-        assert.deepEqual(captureRequest.config.accounts.wall, {username: 'admin', password_env: 'FIXTURE_WALL_PASSWORD'});
-        assert.deepEqual(captureRequest.config.hosts.map(host => host.allow_untrusted_tls), [false, true]);
+        assert.deepEqual(captureRequest.config.accounts.wall, {username: 'wall-operator', password_env: 'FIXTURE_WALL_PASSWORD'});
+        assert.deepEqual(captureRequest.config.hosts.map(host => host.allow_untrusted_tls), [false, true, false]);
+        assert.deepEqual(captureRequest.config.hosts.map(host => host.ip), ['10.10.12.1', '10.10.12.2', '10.10.12.3']);
+        assert.equal(captureRequest.config.services.mold.ip, '192.0.2.32');
+        assert.equal(captureRequest.config.services.wall.ip, '192.0.2.33');
         assert.equal(captureRequest.config.services.wall.settle_seconds, 4);
         assert.equal(captureRequest.config.services.glue, undefined);
         const [pptx] = await Promise.all([

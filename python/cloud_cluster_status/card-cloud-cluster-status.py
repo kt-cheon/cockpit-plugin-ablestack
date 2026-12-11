@@ -10,6 +10,9 @@ import os
 import sys
 import argparse
 import json
+import ipaddress
+import socket
+from pathlib import Path
 import logging
 import sh
 import subprocess
@@ -43,6 +46,72 @@ def pcsDetail():
     return ret
 
 
+def xml_flag(element, field):
+    value = element.get(field, '') if element is not None else ''
+    return {'true': True, 'false': False}.get(value.lower())
+
+
+def read_host_profile():
+    try:
+        path = Path(pluginpath) / 'tools/properties/cluster.json'
+        profile = json.loads(path.read_text()).get('clusterConfig')
+        return profile if isinstance(profile, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def node_display(name, profile):
+    hosts = profile.get('hosts')
+    if not isinstance(hosts, list):
+        hosts = []
+    row = next((host for host in hosts if isinstance(host, dict)
+                and name in (host.get('hostname'), host.get('ablecube'), host.get('ablecubePn'))), {})
+    try:
+        address = str(ipaddress.ip_address(name))
+    except ValueError:
+        pcs = profile.get('pcsCluster')
+        pcs_addresses = pcs.values() if isinstance(pcs, dict) else ()
+        address = next((ip for ip in (row.get('ablecube'), row.get('ablecubePn')) if ip and ip in pcs_addresses), '')
+    return {'hostname': row.get('hostname') or name, 'ip': address or ''}
+
+
+def service_states():
+    units = ('pacemaker.service', 'corosync.service')
+    try:
+        status = subprocess.run(
+            ['systemctl', 'show', '--property=Id', '--property=ActiveState', *units],
+            capture_output=True, text=True, timeout=3, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    states = {}
+    for block in status.stdout.strip().split('\n\n'):
+        properties = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+        unit = properties.get('Id')
+        if unit in units:
+            states[unit.removesuffix('.service')] = properties.get('ActiveState', '')
+    return states
+
+
+def fencing_detail(root):
+    devices = []
+    for resource in root.findall('./resources//resource'):
+        agent = resource.get('resource_agent', '')
+        name = resource.get('id', '')
+        if name and agent.startswith('stonith:'):
+            role = resource.get('role', '')
+            if xml_flag(resource, 'failed'):
+                role = 'Failed'
+            elif xml_flag(resource, 'blocked'):
+                role = 'Blocked'
+            running_nodes = list(dict.fromkeys(node.get('name') for node in resource.findall('./node')
+                                               if node.get('name')))
+            devices.append({'name': name, 'agent': agent.removeprefix('stonith:'), 'role': role,
+                            'running_nodes': running_nodes})
+    return {'enabled': xml_flag(root.find('./summary/cluster_options'), 'stonith-enabled'),
+            'devices': devices}
+
+
 def infrastructureDetail():
     """Return Pacemaker infrastructure health from ``pcs status xml``."""
     try:
@@ -73,6 +142,7 @@ def infrastructureDetail():
         resource_node = resource.find('./node') if resource is not None else None
         ccvm_running_node = resource_node.get('name', '') if resource_node is not None else ''
 
+        profile = read_host_profile()
         nodes = []
         online_nodes = []
         offline_nodes = []
@@ -86,7 +156,7 @@ def infrastructureDetail():
                 online_nodes.append(node)
             else:
                 offline_nodes.append(node)
-            nodes.append({'name': node, 'online': is_online})
+            nodes.append({'name': node, 'online': is_online, **node_display(node, profile)})
 
         if offline_nodes:
             health = 'warn'
@@ -114,6 +184,9 @@ def infrastructureDetail():
             'ccvm_role': ccvm_role,
             'ccvm_running_node': ccvm_running_node,
             'current_dc': current_dc.get('name', '') if current_dc is not None else '',
+            'services': service_states(),
+            'status_node': socket.gethostname(),
+            'fencing': fencing_detail(root),
         }
         return createReturn(code=200, val=ret_val)
     except (OSError, ValueError, TypeError, json.JSONDecodeError, ET.ParseError, subprocess.TimeoutExpired):

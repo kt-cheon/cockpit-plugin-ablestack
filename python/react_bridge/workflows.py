@@ -9,6 +9,7 @@ import socket
 import time
 import xml.etree.ElementTree as ET
 
+from guest_ssh import scvm_id, sync_known_hosts
 from operations import atom, checked, choice, flag, host_list, hosts, number, storage_action
 from progress import emit, report_scvm_placement, run
 from scvm_bonding import passthrough_bonds
@@ -105,6 +106,8 @@ def apply_license(a, roles):
     for role in roles:
         target = choice(role, ('ccvm', 'scvm')) + '-mngt'
         run(a, '가상머신 초기 설정 완료 확인', lambda: wait_ready(a, target))
+        if role == 'ccvm':
+            run(a, '가상머신 SSH 호스트 키 등록', lambda: sync_known_hosts(a, required=('ccvm',)))
         run(a, '가상머신 라이선스 등록', lambda: a.success(a.parse_output(
             a.command(argv, target=target, timeout=3600, stdin=script))))
     return {'code': 200}
@@ -382,8 +385,14 @@ def deploy(a, payload, reporter):
             if name == 'license_apply':
                 return a.sync_license_flags()
             if name == 'scvm_prepare':
-                return scvm_prepare(a, payload['scvm_by_host'], payload.get('scvm_cloudinit_by_host'),
-                                    missing_only=missing_only)
+                definitions = payload['scvm_by_host']
+                result = scvm_prepare(a, definitions, payload.get('scvm_cloudinit_by_host'),
+                                      missing_only=missing_only)
+                guests = tuple(scvm_id(local_row(a, target)) for target in definitions)
+                for guest in guests:
+                    wait_ready(a, guest)
+                run(a, '가상머신 SSH 호스트 키 등록', lambda: sync_known_hosts(a, required=guests))
+                return result
             if name in ('scvm_bootstrap', 'ccvm_bootstrap'):
                 return bootstrap(a, name[:4])
             if name == 'storage_verify':
@@ -416,7 +425,10 @@ def deploy(a, payload, reporter):
                 ccvm_lifecycle(a, 'initialize')
                 cloudinit(a, 'ccvm', payload.get('ccvm_cloudinit', {}))
                 ccvm_create(a, payload['ccvm_xml'])
-                return ccvm_lifecycle(a, 'create' if a.cluster()['type'] == 'ablestack-standalone' else 'setup')
+                result = ccvm_lifecycle(a, 'create' if a.cluster()['type'] == 'ablestack-standalone' else 'setup')
+                wait_ready(a, 'ccvm-mngt')
+                run(a, '가상머신 SSH 호스트 키 등록', lambda: sync_known_hosts(a, required=('ccvm',)))
+                return result
             if name == 'monitoring_prepare':
                 return monitoring(a, payload.get('monitoring', {}))
             result = a.deployment_status()

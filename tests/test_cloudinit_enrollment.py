@@ -156,14 +156,15 @@ class CloudInitEnrollmentTests(unittest.TestCase):
                     "set -eu",
                     ["/bin/sh", enrollment + "/bootstrap-vm.sh", enrollment],
                     ["/usr/bin/systemctl", "enable", "--now", "cockpit.socket"],
+                    ["/bin/bash", "/usr/local/sbin/ablestack-vm-root-ssh"],
                     ["/usr/bin/passwd", "--expire", "ablestack"],
-                    ["/usr/bin/passwd", "--expire", "root"],
                 ])
                 users = {user["name"]: user for user in seed["users"]}
                 self.assertNotIn("ablecloud", users)
                 operator = users["ablestack"]
                 self.assertEqual(operator["gecos"], "ablestack")
                 self.assertTrue(operator["hashed_passwd"].startswith("$6$"))
+                self.assert_root_key_policy(seed, users["root"])
                 self.assertEqual(operator["sudo"], "ALL=(ALL) NOPASSWD:ALL")
                 self.assertEqual(operator["ssh_authorized_keys"], ["fixture"])
                 if cluster_type.startswith("ablestack-hci"):
@@ -198,15 +199,24 @@ class CloudInitEnrollmentTests(unittest.TestCase):
                              for command in seed.get("bootcmd", []) + commands))
         self.assertEqual(commands[-3:], [
             ["existing-bootstrap"],
+            ["/bin/bash", "/usr/local/sbin/ablestack-vm-root-ssh"],
             ["/usr/bin/passwd", "--expire", "ablestack"],
-            ["/usr/bin/passwd", "--expire", "root"],
         ])
         users = {user["name"]: user for user in seed["users"]}
         self.assertNotIn("ablecloud", users)
         self.assertNotIn("ablestack-cephadm", users)
         operator = users["ablestack"]
         self.assertEqual(operator["gecos"], "ablestack")
+        self.assertTrue(operator["hashed_passwd"].startswith("$6$"))
+        self.assert_root_key_policy(seed, users["root"])
         self.assertEqual(operator["sudo"], "ALL=(ALL) NOPASSWD:ALL")
+
+    def assert_root_key_policy(self, seed, root):
+        self.assertEqual(root, {"name": "root", "lock_passwd": True, "ssh_authorized_keys": ["fixture"]})
+        self.assertTrue(seed["ssh_deletekeys"])
+        script = next(file for file in seed["write_files"] if file["path"] == "/usr/local/sbin/ablestack-vm-root-ssh")
+        self.assertEqual(script["permissions"], "0700")
+        self.assertEqual(base64.b64decode(script["content"]), (REPO / "shell/host/vm-root-ssh.sh").read_bytes())
 
     def test_scvm_seed_applies_each_mtu_to_its_bond_and_member_interfaces(self):
         seed = self.role_seed("scvm", storage_bonds={
@@ -257,7 +267,7 @@ class CloudInitEnrollmentTests(unittest.TestCase):
         self.assertNotIn('ATTR{address}', names)
         self.assertEqual(seed["power_state"], {"mode": "reboot"})
         self.assertIn(["/usr/bin/systemctl", "enable", "--now", "cockpit.socket"], seed["runcmd"])
-        self.assertEqual(seed["runcmd"][-1], ["/usr/bin/passwd", "--expire", "root"])
+        self.assertEqual(seed["runcmd"][-1], ["/usr/bin/passwd", "--expire", "ablestack"])
         self.assertNotIn("sortEth.sh", yaml.safe_dump(seed))
 
     def test_scvm_802_3ad_profile_keeps_the_configured_lacp_rate(self):

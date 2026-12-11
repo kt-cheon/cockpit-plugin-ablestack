@@ -1627,3 +1627,51 @@
     gap: 2px;
   }
 }
+
+.ct-status-card__host-body {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}
+
+.ct-status-card__host-summary {
+  grid-template-columns: repeat(auto-fit, minmax(min(8rem, 100%), 1fr));
+}
+
+.ct-status-card__host-subheading {
+  margin-block-end: 8px;
+  font-size: .9375rem;
+  font-weight: 600;
+}
+
+.ct-status-card__host-table {
+  overflow-x: auto;
+  border: 1px solid var(--pf-t--global--border--color--default);
+  border-radius: 7px;
+}
+
+.ct-status-card__host-roles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ct-status-card__host-details {
+  padding: 10px 12px;
+  border: 1px solid var(--pf-t--global--border--color--default);
+  border-radius: 7px;
+
+  > summary {
+    cursor: pointer;
+    font-weight: 600;
+  }
+
+  > :not(summary) {
+    margin-block-start: 8px;
+  }
+}
+
+.ct-status-card__host-query-node {
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: .8125rem;
+}

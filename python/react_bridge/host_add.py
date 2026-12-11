@@ -7,6 +7,7 @@ import socket
 import time
 import xml.etree.ElementTree as ET
 
+from guest_ssh import sync_known_hosts
 from operations import flag
 from progress import emit, run
 from subprocess import TimeoutExpired
@@ -516,6 +517,7 @@ def add_host(a, payload):
         command_json(a, script, [profile, all_entries, aliases])
         command_json(a, script, [profile, entries, []], target=issuer)
     run(a, '기존 호스트와 추가 호스트에 클러스터 구성 파일 동기화', sync)
+    sync_known_hosts(a, profile=profile['clusterConfig'])
 
     # Inherit the state of the shared CCVM, without flagging the new SCVM as configured.
     settings = json.loads(a.command(['cat', PLUGIN + '/tools/properties/ablestack.json'],
