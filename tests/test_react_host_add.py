@@ -59,17 +59,19 @@ class HostAddTests(unittest.TestCase):
             if argv[0] == 'cibadmin':
                 return '<configuration/>'
             if argv[0] == 'cat':
-                return '{}'
+                return json.dumps({'bootstrap': {'ccvm': 'true'}, 'deployment_identity': {'ccvm': 'deployed-id'}})
             return ''
 
         adapter = Adapter(responses)
         with patch.object(host_add.socket, 'gethostname', return_value='cube4.example.com'), \
                 patch.object(host_add, 'copy_ccvm') as copy_ccvm, \
+                patch.object(host_add, 'checked') as complete, \
                 patch.object(host_add, 'sync_migration_keys'), patch.object(host_add, 'add_pcs_node') as join:
             result = host_add.add_host(adapter, {'existing_cluster': base, 'cluster': {
                 'type': base['type'], 'new_hostname': 'cube4', 'hosts': [*base['hosts'], row],
             }})
         self.assertEqual(result['code'], 200)
+        complete.assert_called_once_with(adapter, 'common/center_progress.py', ['ccvm-complete', 'deployed-id'])
         self.assertEqual(copy_ccvm.call_args.args[1], 'cube1')
         join.assert_called_once_with(adapter, 'cube1', '198.51.100.4', None, 'cube4')
         self.assertEqual([call[0][-1] for call in adapter.calls if call[0][0] == 'ping'], list(base['pcsCluster'].values()))
@@ -125,7 +127,8 @@ class HostAddTests(unittest.TestCase):
                     result = host_add.add_host(adapter, {'existing_cluster': base, 'cluster': {
                         'type': base['type'], 'new_hostname': 'cube4', 'hosts': [*base['hosts'], row], 'ipmi': ipmi}})
                 self.assertEqual(result['code'], 200)
-                prepare.assert_called_once_with(adapter, 'cube1', cib.return_value, row['ablecubePn'], 'cube4', ipmi, 4)
+                prepare.assert_called_once_with(adapter, 'cube1', cib.return_value, row['ablecubePn'], 'cube4', ipmi, 4,
+                                                ['cube1', 'cube2', 'cube3'])
                 join.assert_called_once_with(adapter, 'cube1', row['ablecubePn'], 'glue-gfs', 'cube4')
                 flag.assert_called_once_with(adapter, 'bootstrap', 'gfs_configure')
                 self.assertEqual(json.loads(save.call_args.args[2][1]), center)
@@ -170,9 +173,14 @@ class HostAddTests(unittest.TestCase):
                 return {'lvs': 'vg_glue\n', 'pvs': 'vg_glue:uuid-example:/dev/sda1\n',
                         'gfs2_edit': '\n'.join(f'File    journal{i}' for i in range(count))}.get(argv[0], '')
             adapter = Adapter(responses)
-            self.assertEqual(host_add.gfs_prepare(adapter, 'cube1', cib, '198.51.100.4', 'cube4',
-                                                 {'ip': '192.0.2.41', 'user': 'admin', 'password': 'sample'}, 4),
-                             'glue-gfs')
+            peers = ['cube1', 'cube2', 'cube3']
+            with patch.object(host_add.writesame, 'on_host', return_value={'wwid': 'mpath-1'}) as mounted, \
+                    patch.object(host_add, 'prepare_luns') as protect:
+                self.assertEqual(host_add.gfs_prepare(adapter, 'cube1', cib, '198.51.100.4', 'cube4',
+                                                     {'ip': '192.0.2.41', 'user': 'admin', 'password': 'sample'},
+                                                     4, peers), 'glue-gfs')
+            mounted.assert_called_once_with('cube1', 'mounted', host_add.GFS_MOUNT)
+            protect.assert_called_once_with(mounted.return_value, peers)
             self.assertEqual(sum(argv[0] == 'gfs2_jadd' for argv, _ in adapter.calls), 4 - count)
 
 

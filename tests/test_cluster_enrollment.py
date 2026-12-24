@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import stat
 import sys
 import tempfile
@@ -121,6 +122,77 @@ class ClusterEnrollmentTests(unittest.TestCase):
 
     def export(self, host):
         return enrollment.export_registration(host, self.root / "cube1/var", self.root / "cube1/properties")
+
+    def test_extension_request_runs_the_installed_script_on_the_issuer(self):
+        base = profile()
+        base["clusterConfig"]["hosts"].reverse()
+        request = {"name": "cube4", "base": base}
+        result = CompletedProcess([], 0, b'{"registration": {}}', b'')
+        with patch.object(extension.subprocess, "run", return_value=result) as invoke:
+            self.assertEqual(extension.request_extension(request), {"registration": {}})
+        argv = invoke.call_args.args[0]
+        self.assertEqual(argv[0], "ssh")
+        self.assertEqual(argv[-2], "root@192.0.2.11")
+        self.assertEqual(argv[-1], "python3 /usr/libexec/ablestack/node-agent/cluster_extension.py extend")
+        self.assertEqual(json.loads(invoke.call_args.kwargs["input"]), request)
+
+    def test_vm_third_host_gets_a_new_identity_only_at_join(self):
+        base = profile("ablestack-vm")
+        cluster = base["clusterConfig"]
+        cluster["hosts"] = [{key: row[key] for key in ("hostname", "ablecube", "index")}
+                            for row in cluster["hosts"][:2]]
+        cluster["pcsCluster"] = {"hostname1": "192.0.2.11", "hostname2": "192.0.2.12"}
+        self.prepare(cluster=base, allow_create=True)
+        self.prepare("cube2", cluster=base, registration=self.export("cube2"))
+        issuer = self.root / "cube1"
+        bundles = issuer / "var/issuer-bundles"
+        guest = self.root / "ccvm"
+        staged = guest / "var/enrollment/ccvm"
+        shutil.copytree(bundles / "ccvm", staged)
+        node_setup.import_bundle(staged, "192.0.2.31", guest / "etc")
+        enrollment.save_registration(enrollment.vm_registration_document("ccvm", base, staged), guest / "properties")
+        extension.write_json(guest / "properties/cluster.json", base)
+        original = {node: provision.fingerprint(bundles / node / "node.crt")
+                    for node in ("cube1", "cube2", "ccvm")}
+        self.assertFalse((issuer / "properties/cube3.cube-agent.json").exists())
+        self.assertFalse((bundles / "cube3").exists())
+        self.assertEqual(enrollment.registration_exports(issuer / "var"), ["cube1", "cube2"])
+        root = self.root
+
+        class Client:
+            def rpc(self, node, operation):
+                assert node in original and operation == "health"
+
+            def execute(self, node, argv, stdin, timeout):
+                home = root / node
+                extension.update_peer(json.loads(stdin), home / "etc", home / "var", home / "properties",
+                                      firewall=lambda *_: None)
+                return CompletedProcess(argv, 0, b"", b"")
+
+        row = {"hostname": "cube3", "ablecube": "192.0.2.13"}
+        result = extension.extend({"name": "cube3", "host": row, "pcs_address": row["ablecube"], "base": base},
+                                  Client(), config_dir=issuer / "etc", state_dir=issuer / "var",
+                                  properties_dir=issuer / "properties", restart=lambda: None,
+                                  firewall=lambda *_: None, verify_network=lambda *_: None)
+        registration = self.export("cube3")
+        self.assertEqual(registration, result["registration"])
+        self.assertEqual(set(registration["bundles"]), {"cube3", "ccvm"})
+        self.assertEqual(node_setup.read_json(guest / "properties/cluster.json"), result["profile"])
+        vm_export = node_setup.read_json(guest / "properties/ccvm.cube-agent.json")
+        self.assertEqual(vm_export, enrollment.vm_registration_document("ccvm", result["profile"], staged))
+        self.assertEqual(vm_export["digest"], registration["digest"])
+        self.assertEqual(set(vm_export["bundles"]), {"ccvm"})
+        self.assertEqual(json.loads(vm_export["bundles"]["ccvm"]["agent.json"]),
+                         json.loads(registration["bundles"]["ccvm"]["agent.json"]))
+        self.prepare("cube3", cluster=result["profile"], registration=registration)
+        fresh = provision.fingerprint(self.root / "cube3/etc/node.crt")
+        self.assertNotIn(fresh, original.values())
+        for node, fingerprint in original.items():
+            self.assertEqual(provision.fingerprint(self.root / node / "etc/node.crt"), fingerprint)
+        for node in (*original, "cube3"):
+            active = node_setup.read_json(self.root / node / "etc/agent.json")
+            self.assertEqual(set(active["peers"]), {*original.values(), fresh})
+            self.assertEqual(set(active["nodes"]), {*original, "cube3"})
 
     def test_extend_hci_retains_existing_identities_and_reuses_new_registration_on_retry(self):
         base = profile()

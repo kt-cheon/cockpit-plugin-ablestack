@@ -313,6 +313,24 @@ class WritesameTests(unittest.TestCase):
                 self.assertEqual(mode.read_text(), 'writesame_16_unmap\n')
         self.assertEqual(sum(cmd[0] == 'restorecon' for cmd in self.commands), 3)
 
+    def test_join_compares_existing_hosts_but_only_updates_the_new_member(self):
+        with patch.object(policy, 'on_host', side_effect=self.host) as run:
+            verified = policy.protect_luns(self.disks, ['cube3'], reference_hosts=['cube1', 'cube2'])
+        self.assertEqual(set(verified), {'cube3'})
+        for host in ('cube1', 'cube2'):
+            self.assertEqual([call.args[1] for call in run.call_args_list if call.args[0] == host], ['probe'])
+            self.assertFalse((self.root / host / 'writesame.rules').exists())
+
+    def test_join_stops_before_writes_if_new_member_has_fewer_paths(self):
+        wwid = next(iter(self.disks))
+        mode, slave = self.settings['cube3', wwid][-1]
+        (mode.parent / 'device/wwid').unlink()
+        slave.unlink()
+        with patch.object(policy, 'on_host', side_effect=self.host) as run:
+            with self.assertRaisesRegex(ValueError, f'cube3 · {wwid} · 경로 3/4'):
+                policy.protect_luns(self.disks, ['cube3'], reference_hosts=['cube1', 'cube2'])
+        self.assertEqual([call.args[1] for call in run.call_args_list], ['probe'] * 3)
+
     def test_degraded_peer_blocks_all_rule_changes_before_first_apply(self):
         wwid = next(iter(self.disks))
         mode, slave = self.settings['cube2', wwid][-1]

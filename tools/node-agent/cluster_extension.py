@@ -10,7 +10,6 @@ import re
 import socket
 from pathlib import Path
 import shutil
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -80,6 +79,21 @@ def update_peer(request, config_dir=setup.CONFIG_DIR, state_dir=setup.STATE_DIR,
         aliases = next(item["target_aliases"] for item in layout["inventory"]["nodes"] if item["id"] == node_id)
         config["target_aliases"] = aliases
         return config
+
+    # Cloud-init guests keep a separate copy of their own enrollment bundle.
+    # Keep its relative TLS paths and keys, not the active agent's runtime paths.
+    staged = state_dir / "enrollment" / name
+    if name not in layout["hosts"] and (staged / "agent.json").is_file():
+        profile = request["profile"]
+        settings = setup.read_json(staged / "agent.json")
+        if (settings.get("node_id") != name or
+                provision.fingerprint(staged / "node.crt") != provision.fingerprint(current["tls"]["cert"]) or
+                enrollment.cluster_layout(profile) != layout):
+            raise ValueError("VM enrollment does not match the active agent and cluster")
+        setup.validate_identity(staged, settings, node["address"])
+        write_json(staged / "agent.json", merge(settings, name))
+        enrollment.save_registration(enrollment.vm_registration_document(name, profile, staged), properties_dir)
+        write_json(properties_dir / "cluster.json", profile)
 
     write_json(config_dir / "agent.json", merge(current, node["id"]))
     firewall(setup.read_json(config_dir / "install.json"), config_dir)
@@ -181,6 +195,8 @@ def extend(request, client, *, config_dir=setup.CONFIG_DIR, state_dir=setup.STAT
     script = Path(__file__).read_text()
     for node in old_nodes:
         body = dict(peer_update, node=node)
+        if node not in layout["hosts"]:
+            body["profile"] = profile
         if node == local:
             update_peer(body, config_dir, state_dir, properties_dir, firewall)
             restart()
@@ -211,7 +227,9 @@ def request_extension(request):
     previous = [row for row in request["base"]["clusterConfig"]["hosts"] if row["hostname"] != name]
     issuer = min(previous, key=lambda row: int(row["index"]))
     address = str(ipaddress.IPv4Address(issuer["ablecube"]))
-    command = "python3 -c " + shlex.quote(Path(__file__).read_text()) + " extend"
+    # The issuer reads its own source to run update-peer on the existing nodes.
+    # Invoke the script installed by ablecube-agent so Python sets __file__.
+    command = "python3 /usr/libexec/ablestack/node-agent/cluster_extension.py extend"
     result = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
                              "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new",
                              "-i", "/root/.ssh/id_rsa", "root@" + address, command],

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import socket
+import sys
 import time
 import xml.etree.ElementTree as ET
 
@@ -12,6 +13,10 @@ from cloud_center import cloud_center
 from operations import checked, flag
 from progress import emit, run
 from subprocess import TimeoutExpired
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'common'))
+import gfs_writesame as writesame
+from gfs_iscsi import prepare_luns
 
 
 AGENT_DIR = '/usr/libexec/ablestack/node-agent'
@@ -192,7 +197,7 @@ if process.returncode:
 """
 
 
-def gfs_prepare(a, peer, cib, address, name, ipmi, node_count):
+def gfs_prepare(a, peer, cib, address, name, ipmi, node_count, existing_hosts):
     clones = {item.get('id'): item for item in cib.findall('./resources/clone')}
     locking = clones.get('glue-locking-clone')
     if locking is None or not {'glue-dlm', 'glue-lvmlockd'} <= {item.get('id') for item in locking.findall('.//primitive')}:
@@ -214,6 +219,8 @@ def gfs_prepare(a, peer, cib, address, name, ipmi, node_count):
         a.command(['mpathconf', '--enable'])
         a.command(['systemctl', 'enable', '--now', 'multipathd'])
     a.command(['udevadm', 'settle'])
+    luns = writesame.on_host(peer, 'mounted', GFS_MOUNT)
+    prepare_luns(luns, existing_hosts)
     a.command(['lvmconfig', '--validate', '--config', 'global { use_lvmlockd=1 }'])
     command_json(a, ['python3', '-c', PREPARE_LVM], sorted(volumes), timeout=90)
     fence_id = 'fence-' + name
@@ -508,7 +515,8 @@ def add_host(a, payload):
         if gfs:
             node_count = 1 + sum(bool(value) and value != address for value in cluster['pcsCluster'].values())
             filesystem = run(a, 'GFS2 공유 디스크, fencing, DLM 및 저널 준비',
-                             lambda: gfs_prepare(a, issuer, cib, address, name, data['ipmi'], node_count))
+                             lambda: gfs_prepare(a, issuer, cib, address, name, data['ipmi'], node_count,
+                                                 [item['hostname'] for item in previous]))
         run(a, '기존 PCS 클러스터에 추가 호스트 가입', lambda: add_pcs_node(a, issuer, address, filesystem, name))
 
     def sync():
@@ -534,9 +542,13 @@ def add_host(a, payload):
 
     if existing_center:
         checked(a, 'common/center_progress.py', ['cloud-center-config', json.dumps(center)])
+    identity = settings.get('deployment_identity', {}).get('ccvm')
     for section, key in [('bootstrap', 'ccvm'), ('bootstrap', 'gfs_configure'), ('monitoring', 'wall')]:
         if existing_center and key != 'gfs_configure':
             continue
         if str(settings.get(section, {}).get(key, False)).lower() == 'true':
-            flag(a, section, key)
+            if key == 'ccvm' and identity:
+                checked(a, 'common/center_progress.py', ['ccvm-complete', identity])
+            else:
+                flag(a, section, key)
     return {'code': 200, 'message': '추가 호스트 구성이 완료되었습니다.'}

@@ -36,10 +36,13 @@ function cockpitTransportHostname(): string {
 }
 
 function firstRoutableIpv4(value: string): string {
-    return value
+    const addresses = value
             .split(/\s+/)
             .map((item) => item.trim())
-            .find((item) => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(item) && item !== "127.0.0.1") ?? "";
+            .filter((item) => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(item) && item !== "127.0.0.1");
+    // hostname -I can list a storage interface before the Cockpit management IP.
+    const connected = typeof window === "undefined" ? "" : window.location.hostname;
+    return addresses.includes(connected) ? connected : addresses[0] ?? "";
 }
 
 export async function fetchCurrentHostname(): Promise<string> {

@@ -725,6 +725,9 @@ def boot():
 
 
 def local_action(action, payload):
+    if action == 'iscsi-portals':
+        from gfs_iscsi import portals
+        return portals(payload)
     if action == 'mounted':
         return cluster_luns(payload)
     if action == 'discover':
@@ -788,7 +791,7 @@ def on_host(host, action, payload=None):
         raise ValueError(f'{host or socket.gethostname()} · {action} · {error}') from None
 
 
-def protect_luns(devices, hosts, *, rescan=False):
+def protect_luns(devices, hosts, *, rescan=False, reference_hosts=()):
     if not devices:
         return {}
     hosts = list(dict.fromkeys(hosts))
@@ -800,7 +803,9 @@ def protect_luns(devices, hosts, *, rescan=False):
             on_host(host, 'discover')
     # Probe every member before installing any policy. A peer with more paths
     # exposes a degraded multipath member even on the first installation.
-    observed = {host: on_host(host, 'probe', policy) for host in hosts}
+    # During a host join, compare against the live cluster without changing
+    # the running members' udev rules or SCSI settings.
+    observed = {host: on_host(host, 'probe', policy) for host in dict.fromkeys([*hosts, *reference_hosts])}
     for wwid, entry in policy.items():
         entry['minimum'] = max(len(luns[wwid]['paths']) for luns in observed.values())
     for host, luns in observed.items():
